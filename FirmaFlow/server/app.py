@@ -11,10 +11,11 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, DateTime, Integer, String, create_engine, select
+from sqlalchemy import Boolean, DateTime, Integer, String, create_engine, select, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 APP_NAME = "FirmaFlow Auth API"
+API_VERSION = "2.2"
 TOKEN_TTL_SECONDS = int(os.getenv("TOKEN_TTL_SECONDS", "43200"))
 AUTH_SECRET = os.getenv("AUTH_SECRET", "").strip()
 ADMIN_KEY = os.getenv("ADMIN_KEY", "").strip()
@@ -40,6 +41,7 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(80), unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(120), default="")
     password_hash: Mapped[str] = mapped_column(String(255))
+    notario_url: Mapped[str] = mapped_column(String(500), default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -47,6 +49,24 @@ class User(Base):
     )
 
 Base.metadata.create_all(engine)
+
+def ensure_schema():
+    """Atualiza instalações existentes sem apagar usuários."""
+    try:
+        inspector = inspect(engine)
+        columns = {col["name"] for col in inspector.get_columns("users")}
+        if "notario_url" not in columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE users "
+                        "ADD COLUMN notario_url VARCHAR(500) DEFAULT ''"
+                    )
+                )
+    except Exception as exc:
+        print(f"[FirmaFlow] Aviso de migração: {exc}")
+
+ensure_schema()
 
 def _b64e(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
@@ -116,6 +136,7 @@ class PublicRegisterInput(BaseModel):
     username: str = Field(min_length=3, max_length=80)
     password: str = Field(min_length=6, max_length=200)
     display_name: str = Field(min_length=3, max_length=120)
+    notario_url: str = Field(min_length=8, max_length=500)
 
 class UserCreate(BaseModel):
     username: str = Field(min_length=3, max_length=80)
@@ -126,16 +147,29 @@ class UserCreate(BaseModel):
 class UserStatus(BaseModel):
     active: bool
 
+class NotarioUrlInput(BaseModel):
+    notario_url: str = Field(min_length=8, max_length=500)
+
 app = FastAPI(title=APP_NAME)
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": APP_NAME}
+    return {"ok": True, "service": APP_NAME, "api_version": API_VERSION}
 
 @app.post("/api/register", status_code=201)
 def public_register(payload: PublicRegisterInput):
     username = payload.username.strip().lower()
     display_name = payload.display_name.strip()
+    notario_url = payload.notario_url.strip()
+
+    if not (
+        notario_url.startswith("https://")
+        or notario_url.startswith("http://")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Link do Notário inválido.",
+        )
 
     if not username.replace("_", "").replace(".", "").isalnum():
         raise HTTPException(
@@ -152,6 +186,7 @@ def public_register(payload: PublicRegisterInput):
             username=username,
             display_name=display_name,
             password_hash=hash_password(payload.password),
+            notario_url=notario_url,
             active=True,
         )
         db.add(user)
@@ -162,6 +197,7 @@ def public_register(payload: PublicRegisterInput):
             "ok": True,
             "username": user.username,
             "status": "active",
+            "notario_url": user.notario_url or "",
             "message": "Cadastro criado e acesso liberado.",
         }
 
@@ -186,6 +222,7 @@ def login(payload: LoginInput):
             "expires_at": expires_at,
             "username": user.username,
             "display_name": user.display_name or user.username,
+            "notario_url": user.notario_url or "",
         }
 
 @app.get("/api/session")
@@ -203,8 +240,43 @@ def session(authorization: Optional[str] = Header(default=None)):
             "valid": True,
             "username": user.username,
             "display_name": user.display_name or user.username,
+            "notario_url": user.notario_url or "",
             "expires_at": payload["exp"],
         }
+
+@app.patch("/api/profile/notario-url")
+@app.post("/api/profile/notario-url")
+def update_my_notario_url(
+    payload: NotarioUrlInput,
+    authorization: Optional[str] = Header(default=None),
+):
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Token não informado.")
+
+    token_value = authorization.split(" ", 1)[1].strip()
+    token_data = parse_token(token_value)
+    notario_url = payload.notario_url.strip()
+
+    if not (
+        notario_url.startswith("https://")
+        or notario_url.startswith("http://")
+    ):
+        raise HTTPException(status_code=400, detail="Link do Notário inválido.")
+
+    with SessionLocal() as db:
+        user = db.scalar(
+            select(User).where(User.username == token_data["sub"])
+        )
+        if not user or not user.active:
+            raise HTTPException(status_code=401, detail="Usuário inválido.")
+
+        user.notario_url = notario_url
+        db.commit()
+        return {
+            "ok": True,
+            "notario_url": user.notario_url,
+        }
+
 
 @app.get("/api/admin/users")
 def list_users(x_admin_key: Optional[str] = Header(default=None)):
@@ -215,6 +287,7 @@ def list_users(x_admin_key: Optional[str] = Header(default=None)):
             "id": u.id,
             "username": u.username,
             "display_name": u.display_name,
+            "notario_url": u.notario_url or "",
             "active": u.active,
             "created_at": u.created_at.isoformat() if u.created_at else None,
         } for u in users]
